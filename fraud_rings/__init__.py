@@ -8,6 +8,7 @@ tested, and benchmarked without touching sensitive data.
 from fraud_rings.detection import (
     Burst,
     detect_bursts,
+    detect_communities,
     evaluate,
     find_rings,
     link_entities,
@@ -19,6 +20,7 @@ __all__ = [
     "Entity",
     "RingGenerator",
     "detect_bursts",
+    "detect_communities",
     "evaluate",
     "find_rings",
     "link_entities",

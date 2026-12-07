@@ -99,10 +99,42 @@ for b in detect_bursts(entities):
     print(b.summary())
 ```
 
+## Community detection (Louvain)
+
+Connected components merge on any single shared attribute, which cuts
+both ways: one stray shared phone number chains two separate rings into
+a single component, and nothing downstream can split them again.
+`detect_communities()` runs Louvain community detection over the same
+links, weighted by signal strength: a shared device or near-duplicate
+SSN pulls hardest, a shared phone or address less, and weak signals add
+up when a pair shares several attributes at once. Modularity
+optimisation then cuts the graph where the internal density does not
+justify keeping nodes together. A `resolution` parameter tunes the cut:
+higher splits finer, lower merges more.
+
+```python
+from fraud_rings import RingGenerator, detect_communities, evaluate
+
+entities = RingGenerator(seed=42).generate(n=500, n_rings=3)
+clusters = detect_communities(entities, resolution=1.0)
+print(evaluate(entities, clusters).summary())
+```
+
+Honest numbers: on the standard generated data the two methods agree
+exactly (seed 42, 500 entities: 3 clusters, precision 1.00, recall
+1.00, 3 of 3 rings), and they kept agreeing on every larger run tried,
+up to 2,000 entities and 10 rings. The planted rings are dense and
+well separated, so there is nothing for the weighting to fix. The
+difference shows in the bridged case in `examples/community_example.py`:
+two 6-member rings joined by one shared phone come back as a single
+12-member component, while Louvain cuts the bridge and returns the two
+rings, each with its own evidence (shared device x15, near-duplicate
+SSN x15).
+
 ## Roadmap
 
 - [x] Temporal burst detection (many applications in a short window)
-- [ ] Louvain community detection for rings that share *weak* signals across many attributes
+- [x] Louvain community detection for rings that share *weak* signals across many attributes
 - [ ] GNN-based ring scorer (GraphSAGE over the entity graph)
 - [ ] Larger, noisier attribute pools + adversarial ring variants that dodge naive linking
 

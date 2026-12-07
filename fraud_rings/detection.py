@@ -1,7 +1,7 @@
 """Shared-attribute linking + connected-component ring detection,
-plus temporal burst detection.
+plus temporal burst detection and Louvain community detection.
 
-Detection in three passes:
+Detection in four passes:
 1. link_entities: edge between two entities when they share a device_id,
    phone, exact address, or near-duplicate SSN (Hamming distance <= 1).
 2. find_rings: union-find connected components over those edges, filtered
@@ -10,6 +10,10 @@ Detection in three passes:
    with >= min_count applications are bursts. Catches rings that dodge
    attribute linking (unique devices/phones per member) but still apply
    in a tight burst — the classic synthetic-identity spray pattern.
+4. detect_communities: Louvain community detection over the same links,
+   weighted by signal strength, for graphs where plain connected
+   components over-merge (one weak shared attribute chaining two rings
+   into a single component).
 evaluate() scores recovered clusters against the planted labels.
 """
 
@@ -178,6 +182,173 @@ def find_rings(entities: list[Entity], min_size: int = 2,
                                     evidence=dict(evidence_by_root.get(root, {}))))
     return sorted(clusters, key=lambda c: c.size, reverse=True)
 
+
+def _evidence_for(members: list[str],
+                  edge_by_pair: dict[tuple[str, str], Edge]) -> dict[str, int]:
+    """Count shared-attribute evidence over the edges inside a cluster."""
+    evidence: dict[str, int] = defaultdict(int)
+    member_set = set(members)
+    for (a, b), edge in edge_by_pair.items():
+        if a in member_set and b in member_set:
+            for reason in edge.reasons:
+                evidence[reason] += 1
+    return dict(evidence)
+
+
+# Edge weights for community detection: how hard each shared attribute
+# should pull two entities into the same community. A shared device or a
+# near-duplicate SSN is a strong identity signal. A shared phone or
+# address is weaker on its own, but weak signals add up when a pair
+# shares several attributes at once.
+_REASON_WEIGHTS = {
+    "shared device": 3.0,
+    "near-duplicate SSN": 3.0,
+    "shared phone": 2.0,
+    "shared address": 2.0,
+    "address variant": 2.0,
+}
+
+
+def _local_moving(adj: dict, resolution: float) -> dict:
+    """One Louvain phase: move each node to the neighbouring community
+    with the best modularity gain, repeat until no move improves it.
+
+    Deterministic: nodes and candidate communities are visited in sorted
+    order, and ties keep the node in its current community.
+    """
+    nodes = sorted(adj)
+    degree = {u: sum(adj[u].values()) for u in nodes}
+    m2 = sum(degree.values())  # 2m in the modularity formula
+    comm = {u: i for i, u in enumerate(nodes)}
+    tot = {i: degree[u] for u, i in comm.items()}
+    next_id = len(nodes)
+
+    improved = True
+    while improved:
+        improved = False
+        for u in nodes:
+            cu = comm[u]
+            w_to: dict[int, float] = defaultdict(float)
+            for v, w in adj[u].items():
+                if v != u:
+                    w_to[comm[v]] += w
+            if not w_to:
+                continue
+            tot[cu] -= degree[u]
+
+            def gain(c: int) -> float:
+                return (w_to.get(c, 0.0)
+                        - resolution * tot.get(c, 0.0) * degree[u] / m2)
+
+            best_c, best_gain = cu, gain(cu)
+            for c in sorted(w_to):
+                if c != cu and gain(c) > best_gain + 1e-12:
+                    best_c, best_gain = c, gain(c)
+            if best_gain < -1e-12:
+                # every neighbouring community is a net loss: go singleton
+                best_c = next_id
+                next_id += 1
+            comm[u] = best_c
+            tot[best_c] = tot.get(best_c, 0.0) + degree[u]
+            if best_c != cu:
+                improved = True
+    return comm
+
+
+def _aggregate(adj: dict, comm: dict) -> dict:
+    """Collapse each community into a single node. Edge weights add up,
+    and weight inside a community becomes a self-loop on its node."""
+    new_adj: dict[int, dict[int, float]] = defaultdict(
+        lambda: defaultdict(float))
+    for u, nbrs in adj.items():
+        for v, w in nbrs.items():
+            new_adj[comm[u]][comm[v]] += w
+    return {c: dict(nbrs) for c, nbrs in new_adj.items()}
+
+
+def _louvain(adj: dict, resolution: float) -> dict:
+    """Multi-level Louvain: local moving, aggregate, repeat until the
+    partition stops changing. Returns {node: community label}."""
+    membership = {u: u for u in adj}
+    graph = adj
+    while True:
+        comm = _local_moving(graph, resolution)
+        labels: dict[int, int] = {}
+        relabelled = {}
+        for u in sorted(graph):
+            c = comm[u]
+            if c not in labels:
+                labels[c] = len(labels)
+            relabelled[u] = labels[c]
+        membership = {orig: relabelled[sup]
+                      for orig, sup in membership.items()}
+        if len(labels) == len(graph) or len(labels) == 1:
+            return membership
+        graph = _aggregate(graph, relabelled)
+
+
+def detect_communities(entities: list[Entity], resolution: float = 1.0,
+                       min_size: int = 2,
+                       normalize_addresses: bool = True) -> list[RingCluster]:
+    """Find rings with Louvain community detection over a weighted
+    link graph.
+
+    find_rings() merges on any single shared attribute, so one stray
+    shared phone can chain two separate rings, or a ring plus a few
+    benign applicants, into one big component. Here each link is
+    weighted by the strength of what is shared (see _REASON_WEIGHTS),
+    weak signals accumulate across attributes, and Louvain modularity
+    optimisation cuts the graph where the internal density does not
+    justify keeping nodes together.
+
+    resolution tunes the cut: higher values split into smaller, tighter
+    communities, lower values merge more aggressively. Returns the same
+    RingCluster objects as find_rings(), so evaluate() scores both.
+    """
+    edges = link_entities(entities,
+                          normalize_addresses=normalize_addresses)
+    if not edges:
+        return []
+    adj: dict[str, dict[str, float]] = defaultdict(dict)
+    edge_by_pair: dict[tuple[str, str], Edge] = {}
+    for edge in edges:
+        weight = sum(_REASON_WEIGHTS.get(r, 1.0) for r in edge.reasons)
+        adj[edge.a][edge.b] = weight
+        adj[edge.b][edge.a] = weight
+        edge_by_pair[(edge.a, edge.b)] = edge
+
+    partition = _louvain({u: dict(nbrs) for u, nbrs in adj.items()},
+                         resolution)
+    groups: dict[int, list[str]] = defaultdict(list)
+    for node, c in partition.items():
+        groups[c].append(node)
+
+    clusters = []
+    for members in groups.values():
+        if len(members) < min_size:
+            continue
+        clusters.append(RingCluster(
+            members=sorted(members),
+            evidence=_evidence_for(members, edge_by_pair)))
+    return sorted(clusters, key=lambda c: c.size, reverse=True)
+
+
+@dataclass
+class Burst:
+    """A time window with an anomalous application count."""
+    start: object          # datetime of first application in the burst
+    end: object            # datetime of last application in the burst
+    member_ids: list[str] = field(default_factory=list)
+
+    @property
+    def size(self) -> int:
+        return len(self.member_ids)
+
+    def summary(self) -> str:
+        span = self.end - self.start
+        return (f"[burst] {self.start:%Y-%m-%d %H:%M} -> "
+                f"{self.end:%Y-%m-%d %H:%M} "
+                f"({span} span) {self.size} applications")
 
 @dataclass
 class Burst:
