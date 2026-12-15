@@ -131,6 +131,34 @@ two 6-member rings joined by one shared phone come back as a single
 rings, each with its own evidence (shared device x15, near-duplicate
 SSN x15).
 
+## Bridge detection
+
+A bridge is a single link whose removal splits a component in two:
+the only connection between its two sides. `find_bridges()` runs
+Tarjan bridge-finding over the same shared-attribute links and
+returns each bridge with the shared-attribute reasons on the edge
+and the member lists of both sides. Where Louvain makes a judgement
+call about where to cut, a bridge is a fact about the graph, which
+makes the bridge list a natural review list for over-merged rings.
+
+```python
+from fraud_rings import find_bridges
+
+for bridge in find_bridges(entities):
+    print(bridge.a, bridge.b, bridge.reasons,
+          bridge.size_a, bridge.size_b)
+```
+
+Honest numbers: in the bridged case in
+`examples/bridge_example.py` (two 6-member rings joined by one
+shared phone), connected components return 1 cluster of 12, and
+`find_bridges()` returns exactly 1 bridge, a0-b0 via shared phone,
+with sides of 6 and 6 that are exactly the two planted rings. On the
+standard generated data (seed 42, 500 entities, 3 planted rings) it
+returns no bridges at all: the planted rings share device and phone
+pools plus near-duplicate SSNs, so no single link holds any of them
+together.
+
 ## Roadmap
 
 - [x] Temporal burst detection (many applications in a short window)
