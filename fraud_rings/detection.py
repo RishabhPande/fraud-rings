@@ -14,6 +14,9 @@ Detection in four passes:
    weighted by signal strength, for graphs where plain connected
    components over-merge (one weak shared attribute chaining two rings
    into a single component).
+5. find_bridges: Tarjan bridge-finding over the same links. A bridge is
+   the single edge holding two sides of a component together, so it
+   names the exact weak link that pass 4 has to judge.
 evaluate() scores recovered clusters against the planted labels.
 """
 
@@ -331,6 +334,130 @@ def detect_communities(entities: list[Entity], resolution: float = 1.0,
             members=sorted(members),
             evidence=_evidence_for(members, edge_by_pair)))
     return sorted(clusters, key=lambda c: c.size, reverse=True)
+
+
+@dataclass
+class Bridge:
+    """A single link whose removal splits a component in two.
+
+    ``side_a`` holds the sorted member ids reachable from ``a`` once
+    this edge is cut, ``side_b`` the same for ``b``. Together they are
+    exactly the connected component the edge belongs to.
+    """
+    a: str
+    b: str
+    reasons: list[str] = field(default_factory=list)
+    side_a: list[str] = field(default_factory=list)
+    side_b: list[str] = field(default_factory=list)
+
+    @property
+    def size_a(self) -> int:
+        return len(self.side_a)
+
+    @property
+    def size_b(self) -> int:
+        return len(self.side_b)
+
+
+def _side_members(start: str, blocked: tuple[str, str],
+                  adj: dict[str, list[tuple[str, int]]]) -> list[str]:
+    """Sorted ids reachable from ``start`` without crossing ``blocked``."""
+    seen = {start}
+    stack = [start]
+    while stack:
+        u = stack.pop()
+        for v, _eid in adj[u]:
+            if tuple(sorted((u, v))) == blocked:
+                continue
+            if v not in seen:
+                seen.add(v)
+                stack.append(v)
+    return sorted(seen)
+
+
+def find_bridges(entities: list[Entity],
+                 normalize_addresses: bool = True) -> list[Bridge]:
+    """Find bridges in the shared-attribute link graph.
+
+    A bridge is an edge whose removal increases the number of
+    connected components: it is the only link holding its two sides
+    together. Connected components and Louvain both work around a
+    bridge after the fact, a Louvain cut is a judgement call and a
+    component merge hides the weak point entirely. A bridge is a
+    fact about the graph: this one shared attribute, and nothing
+    else, connects these two groups. That makes bridges the natural
+    review list for over-merged rings, one stray shared phone
+    chaining two rings shows up as a single bridge with a ring on
+    each side.
+
+    Uses Tarjan's bridge-finding algorithm (discovery times and
+    lowlink values, iterative DFS so deep chains cannot hit the
+    recursion limit). Nodes and neighbours are visited in sorted
+    order, so the result is deterministic and independent of input
+    order. Runs in O(V + E) for the search, plus one reachability
+    pass per bridge to fill in the two sides.
+    """
+    edges = link_entities(entities, normalize_addresses=normalize_addresses)
+    if not edges:
+        return []
+    nodes = sorted({e.id for e in entities})
+    adj: dict[str, list[tuple[str, int]]] = {n: [] for n in nodes}
+    for idx, edge in enumerate(edges):
+        adj[edge.a].append((edge.b, idx))
+        adj[edge.b].append((edge.a, idx))
+    for n in nodes:
+        adj[n].sort()
+
+    disc: dict[str, int] = {}
+    low: dict[str, int] = {}
+    parent_edge: dict[str, int] = {}
+    parent_node: dict[str, str] = {}
+    bridge_idx: set[int] = set()
+    clock = 0
+    for root in nodes:
+        if root in disc or not adj[root]:
+            continue
+        disc[root] = low[root] = clock
+        clock += 1
+        parent_edge[root] = -1
+        stack = [(root, iter(adj[root]))]
+        while stack:
+            u, it = stack[-1]
+            descended = False
+            for v, eid in it:
+                if eid == parent_edge[u]:
+                    continue
+                if v in disc:
+                    low[u] = min(low[u], disc[v])
+                    continue
+                disc[v] = low[v] = clock
+                clock += 1
+                parent_edge[v] = eid
+                parent_node[v] = u
+                stack.append((v, iter(adj[v])))
+                descended = True
+                break
+            if not descended:
+                stack.pop()
+                if parent_edge[u] != -1:
+                    p = parent_node[u]
+                    low[p] = min(low[p], low[u])
+                    if low[u] > disc[p]:
+                        bridge_idx.add(parent_edge[u])
+
+    bridges = []
+    for idx in sorted(bridge_idx,
+                      key=lambda i: (edges[i].a, edges[i].b)):
+        edge = edges[idx]
+        pair = (edge.a, edge.b)
+        bridges.append(Bridge(
+            a=edge.a,
+            b=edge.b,
+            reasons=list(edge.reasons),
+            side_a=_side_members(edge.a, pair, adj),
+            side_b=_side_members(edge.b, pair, adj),
+        ))
+    return sorted(bridges, key=lambda br: (br.a, br.b))
 
 
 @dataclass
