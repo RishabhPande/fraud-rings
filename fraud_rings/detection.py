@@ -52,6 +52,9 @@ def link_entities(entities: list[Entity],
     link, directly or through a unitless record. Pass False for the original
     exact-match behaviour (lowercase, stripped).
 
+    A blank or missing device, phone, address or SSN is not evidence:
+    two records that both lack a value are not linked on it.
+
     Indexes each attribute once (O(n)) then emits edges per shared bucket,
     avoiding the O(n^2) pairwise scan.
     """
@@ -63,13 +66,22 @@ def link_entities(entities: list[Entity],
     def add(key: str, entity_id: str):
         buckets[key].append(entity_id)
 
+    def present(value) -> bool:
+        return bool(value and value.strip())
+
     for e in entities:
         # Keep the first record, matching the previous list-search semantics.
         by_id.setdefault(e.id, e)
-        add(f"device:{e.device_id}", e.id)
-        add(f"phone:{e.phone}", e.id)
+        if present(e.device_id):
+            add(f"device:{e.device_id}", e.id)
+        if present(e.phone):
+            add(f"phone:{e.phone}", e.id)
+        if not present(e.address):
+            continue
         if normalize_addresses:
             na = normalize_address(e.address)
+            if not na.street:  # a unit with no street names no place
+                continue
             add(f"addr:{na.street}|{na.unit or ''}", e.id)
             building.setdefault(na.street, []).append((e.id, na.unit))
         else:
@@ -78,6 +90,8 @@ def link_entities(entities: list[Entity],
     # Near-duplicate SSNs: bucket by every 8-of-9 digit mask so any pair
     # with Hamming distance <= 1 collides in at least one bucket.
     for e in entities:
+        if not present(e.ssn):
+            continue
         for i in range(9):
             add(f"ssnmask:{i}:{e.ssn[:i] + e.ssn[i+1:]}", e.id)
 
