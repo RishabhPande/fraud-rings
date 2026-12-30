@@ -22,6 +22,7 @@ evaluate() scores recovered clusters against the planted labels.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -53,7 +54,9 @@ def link_entities(entities: list[Entity],
     exact-match behaviour (lowercase, stripped).
 
     A blank or missing device, phone, address or SSN is not evidence:
-    two records that both lack a value are not linked on it.
+    two records that both lack a value are not linked on it. SSNs are
+    compared as 9 digits, with spaces and dashes ignored; masked or
+    partial values are not compared.
 
     Indexes each attribute once (O(n)) then emits edges per shared bucket,
     avoiding the O(n^2) pairwise scan.
@@ -89,11 +92,14 @@ def link_entities(entities: list[Entity],
 
     # Near-duplicate SSNs: bucket by every 8-of-9 digit mask so any pair
     # with Hamming distance <= 1 collides in at least one bucket.
+    ssns: dict[str, str] = {}
     for e in entities:
-        if not present(e.ssn):
+        ssn = re.sub(r"[\s-]", "", e.ssn or "")
+        if len(ssn) != 9 or not ssn.isdigit():
             continue
+        ssns.setdefault(e.id, ssn)
         for i in range(9):
-            add(f"ssnmask:{i}:{e.ssn[:i] + e.ssn[i+1:]}", e.id)
+            add(f"ssnmask:{i}:{ssn[:i] + ssn[i+1:]}", e.id)
 
     edge_reasons: dict[tuple[str, str], list[str]] = defaultdict(list)
     for key, ids in buckets.items():
@@ -106,9 +112,7 @@ def link_entities(entities: list[Entity],
                 if kind == "ssnmask":
                     # confirm actual Hamming distance (mask collision on
                     # distinct positions is possible across buckets)
-                    ea = by_id[pair[0]]
-                    eb = by_id[pair[1]]
-                    if _ssn_hamming(ea.ssn, eb.ssn) > 1:
+                    if _ssn_hamming(ssns[pair[0]], ssns[pair[1]]) > 1:
                         continue
                     reason = "near-duplicate SSN"
                 elif kind == "device":
