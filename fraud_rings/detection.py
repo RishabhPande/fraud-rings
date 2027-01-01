@@ -31,6 +31,21 @@ from fraud_rings.address import normalize_address
 from fraud_rings.generator import Entity
 
 
+def _phone_key(phone: str | None) -> str | None:
+    """The value two records must share to count as the same phone.
+
+    "(408) 555-0101", "408.555.0101" and "4085550101" are one number.
+    Anything that is not a plain number (an extension, say) is compared as
+    written, and a value with no digits at all ("N/A", "-") is no phone.
+    Country codes are not guessed: "+1 408..." stays apart from "408...".
+    """
+    raw = (phone or "").strip()
+    if not any(c.isdigit() for c in raw):
+        return None
+    compact = re.sub(r"[\s().-]", "", raw)
+    return compact if re.fullmatch(r"\+?\d+", compact) else raw
+
+
 def _ssn_hamming(a: str, b: str) -> int:
     return sum(c1 != c2 for c1, c2 in zip(a, b))
 
@@ -56,7 +71,8 @@ def link_entities(entities: list[Entity],
     A blank or missing device, phone, address or SSN is not evidence:
     two records that both lack a value are not linked on it. SSNs are
     compared as 9 digits, with spaces and dashes ignored; masked or
-    partial values are not compared.
+    partial values are not compared. Phone numbers ignore spaces, dots,
+    dashes and parentheses; a value with no digits is not compared.
 
     Indexes each attribute once (O(n)) then emits edges per shared bucket,
     avoiding the O(n^2) pairwise scan.
@@ -77,8 +93,9 @@ def link_entities(entities: list[Entity],
         by_id.setdefault(e.id, e)
         if present(e.device_id):
             add(f"device:{e.device_id}", e.id)
-        if present(e.phone):
-            add(f"phone:{e.phone}", e.id)
+        phone = _phone_key(e.phone)
+        if phone:
+            add(f"phone:{phone}", e.id)
         if not present(e.address):
             continue
         if normalize_addresses:
